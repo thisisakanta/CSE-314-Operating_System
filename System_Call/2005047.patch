@@ -1,0 +1,860 @@
+diff --git a/Makefile b/Makefile
+index 62fd0f8..abf96e7 100644
+--- a/Makefile
++++ b/Makefile
+@@ -139,6 +139,10 @@ UPROGS=\
+ 	$U/_grind\
+ 	$U/_wc\
+ 	$U/_zombie\
++	$U/_myprog\
++	$U/_printuid\
++	$U/_trace\
++	$U/_load\
+ 
+ fs.img: mkfs/mkfs README $(UPROGS)
+ 	mkfs/mkfs fs.img README $(UPROGS)
+diff --git a/kernel/defs.h b/kernel/defs.h
+index d1b6bb9..efcd8af 100644
+--- a/kernel/defs.h
++++ b/kernel/defs.h
+@@ -106,6 +106,9 @@ void            yield(void);
+ int             either_copyout(int user_dst, uint64 dst, void *src, uint64 len);
+ int             either_copyin(void *dst, int user_src, uint64 src, uint64 len);
+ void            procdump(void);
++int             getuid();
++int             trace(int);
++int             info(uint64);
+ 
+ // swtch.S
+ void            swtch(struct context*, struct context*);
+diff --git a/kernel/proc.c b/kernel/proc.c
+index 58a8a0b..3148f13 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -4,16 +4,21 @@
+ #include "riscv.h"
+ #include "spinlock.h"
+ #include "proc.h"
++#include "task.h"
+ #include "defs.h"
+ 
++
+ struct cpu cpus[NCPU];
+ 
+ struct proc proc[NPROC];
+ 
++
+ struct proc *initproc;
+ 
+ int nextpid = 1;
+ struct spinlock pid_lock;
++struct spinlock user_lock;
++struct spinlock shared_lock;
+ 
+ extern void forkret(void);
+ static void freeproc(struct proc *p);
+@@ -51,6 +56,8 @@ procinit(void)
+   
+   initlock(&pid_lock, "nextpid");
+   initlock(&wait_lock, "wait_lock");
++  initlock(&user_lock,"user_lock");
++  initlock(&shared_lock,"shared_lock");
+   for(p = proc; p < &proc[NPROC]; p++) {
+       initlock(&p->lock, "proc");
+       p->state = UNUSED;
+@@ -282,6 +289,7 @@ fork(void)
+   int i, pid;
+   struct proc *np;
+   struct proc *p = myproc();
++ // p->sys_call_num=0;
+ 
+   // Allocate process.
+   if((np = allocproc()) == 0){
+@@ -299,6 +307,8 @@ fork(void)
+   // copy saved user registers.
+   *(np->trapframe) = *(p->trapframe);
+ 
++  np->sys_call_num=p->sys_call_num;
++
+   // Cause fork to return 0 in the child.
+   np->trapframe->a0 = 0;
+ 
+@@ -686,3 +696,51 @@ procdump(void)
+     printf("\n");
+   }
+ }
++
++
++// define a global variable for user id
++int uid = 123;
++
++
++// getter for user id
++int
++getuid(void)
++{
++  return uid;
++}
++
++
++//for trace system call
++
++int trace(int sys_call_number)
++{
++  struct proc *currentproc=myproc();
++  currentproc->sys_call_num=sys_call_number;
++  return 0;
++}
++
++int info(uint64 userptr){
++
++  struct procInfo kernelInfo;
++  struct proc *p;
++  int activeProcess=0;
++  int totalMemoryUsed=0;
++
++  acquire(&shared_lock);
++
++  kernelInfo.totalProcess=NPROC;
++  kernelInfo.totalMemsize=PHYSTOP-KERNBASE;
++
++  for(p=proc ; p<&proc[NPROC]; p++){
++    if(p->state == RUNNABLE || p->state == RUNNING || p->state==SLEEPING){
++      activeProcess++;
++      totalMemoryUsed+=p->sz;
++    }
++  }
++  kernelInfo.activeProcess=activeProcess;
++  kernelInfo.memsize=totalMemoryUsed;
++  copyout(myproc()->pagetable, userptr, (char *)& kernelInfo,sizeof(kernelInfo)) ;
++  release(&shared_lock);
++  return 0;
++
++}
+diff --git a/kernel/proc.h b/kernel/proc.h
+index d021857..2015d70 100644
+--- a/kernel/proc.h
++++ b/kernel/proc.h
+@@ -104,4 +104,5 @@ struct proc {
+   struct file *ofile[NOFILE];  // Open files
+   struct inode *cwd;           // Current directory
+   char name[16];               // Process name (debugging)
++  int sys_call_num;
+ };
+diff --git a/kernel/spinlock.c b/kernel/spinlock.c
+index 9840302..0c3ff14 100644
+--- a/kernel/spinlock.c
++++ b/kernel/spinlock.c
+@@ -22,8 +22,11 @@ void
+ acquire(struct spinlock *lk)
+ {
+   push_off(); // disable interrupts to avoid deadlock.
++  //printf("yes");
+   if(holding(lk))
+     panic("acquire");
++ // printf("yes i am in");
++
+ 
+   // On RISC-V, sync_lock_test_and_set turns into an atomic swap:
+   //   a5 = 1
+diff --git a/kernel/syscall.c b/kernel/syscall.c
+index ed65409..590c61a 100644
+--- a/kernel/syscall.c
++++ b/kernel/syscall.c
+@@ -57,6 +57,7 @@ void
+ argint(int n, int *ip)
+ {
+   *ip = argraw(n);
++  //print("%d",*ip);
+ }
+ 
+ // Retrieve an argument as a pointer.
+@@ -101,31 +102,51 @@ extern uint64 sys_unlink(void);
+ extern uint64 sys_link(void);
+ extern uint64 sys_mkdir(void);
+ extern uint64 sys_close(void);
++extern uint64 sys_getuid(void);
++extern uint64 sys_trace(void);
++extern uint64 sys_info(void);
++extern uint64 sys_setLastCommand(void);
++extern uint64 sys_getLastCommand(void);
++extern uint64 sys_acquireUserLock(void);
++extern uint64 sys_releaseUserLock(void);
++extern uint64 sys_getNthLastCommand(void);
+ 
+ // An array mapping syscall numbers from syscall.h
+ // to the function that handles the system call.
+-static uint64 (*syscalls[])(void) = {
+-[SYS_fork]    sys_fork,
+-[SYS_exit]    sys_exit,
+-[SYS_wait]    sys_wait,
+-[SYS_pipe]    sys_pipe,
+-[SYS_read]    sys_read,
+-[SYS_kill]    sys_kill,
+-[SYS_exec]    sys_exec,
+-[SYS_fstat]   sys_fstat,
+-[SYS_chdir]   sys_chdir,
+-[SYS_dup]     sys_dup,
+-[SYS_getpid]  sys_getpid,
+-[SYS_sbrk]    sys_sbrk,
+-[SYS_sleep]   sys_sleep,
+-[SYS_uptime]  sys_uptime,
+-[SYS_open]    sys_open,
+-[SYS_write]   sys_write,
+-[SYS_mknod]   sys_mknod,
+-[SYS_unlink]  sys_unlink,
+-[SYS_link]    sys_link,
+-[SYS_mkdir]   sys_mkdir,
+-[SYS_close]   sys_close,
++static struct{
++uint64 (*func)(void);
++char *name;
++} syscalls[]= {
++[SYS_fork]    {sys_fork,"fork"},
++[SYS_exit]    {sys_exit,"exit"},
++[SYS_wait]    {sys_wait,"wait"},
++[SYS_pipe]    {sys_pipe,"pipe"},
++[SYS_read]    {sys_read,"read"},
++[SYS_kill]    {sys_kill,"kill"},
++[SYS_exec]    {sys_exec,"exec"},
++[SYS_fstat]   {sys_fstat,"fstat"},
++[SYS_chdir]   {sys_chdir,"chdir"},
++[SYS_dup]     {sys_dup,"dup"},
++[SYS_getpid]  {sys_getpid,"getpid"},
++[SYS_sbrk]    {sys_sbrk,"sbrk"},
++[SYS_sleep]   {sys_sleep,"sleep"},
++[SYS_uptime]  {sys_uptime,"uptime"},
++[SYS_open]    {sys_open,"open"},
++[SYS_write]   {sys_write,"write"},
++[SYS_mknod]   {sys_mknod,"mknod"},
++[SYS_unlink]  {sys_unlink,"unlink"},
++[SYS_link]    {sys_link,"limk"},
++[SYS_mkdir]   {sys_mkdir,"mkdir"},
++[SYS_close]   {sys_close,"close"},
++[SYS_getuid]  {sys_getuid,"getid"},
++[SYS_trace]   {sys_trace,"trace"},
++[SYS_info]    {sys_info,"info"},
++[SYS_setLastCommand] {sys_setLastCommand,"set_last_command"},
++[SYS_getLastCommand] {sys_getLastCommand,"get_last_command"},
++[SYS_acquireUserLock] {sys_acquireUserLock,"set_lock"},
++[SYS_releaseUserLock] {sys_releaseUserLock,"lock_release"},
++[SYS_getNthLastCommand] {sys_getNthLastCommand,"nth_last_command"},
++
+ };
+ 
+ void
+@@ -135,13 +156,32 @@ syscall(void)
+   struct proc *p = myproc();
+ 
+   num = p->trapframe->a7;
+-  if(num > 0 && num < NELEM(syscalls) && syscalls[num]) {
++
++
++  if(num > 0 && num < NELEM(syscalls) && syscalls[num].func) {
+     // Use num to lookup the system call function for num, call it,
+     // and store its return value in p->trapframe->a0
+-    p->trapframe->a0 = syscalls[num]();
+-  } else {
+-    printf("%d %s: unknown sys call %d\n",
++    // int first;
++    // argint(0,&first);
++    if(p->sys_call_num == num){
++    //printf("first");
++    acquire(&p->lock);
++    printf("pid: %d , syscall: %s , args: (",p->pid,syscalls[num].name);
++    release(&p->lock);
++    p->trapframe->a0 = syscalls[num].func();
++    printf(") , return value: %ld\n",p->trapframe->a0);
++
++  }
++  else{
++    p->trapframe->a0 = syscalls[num].func();
++    //printf("%s\n",syscalls[num].name);
++  }
++  //printf("%s\n",syscalls[num].name);
++} else {
++    printf("%d %s\n: unknown sys call %d\n",
+             p->pid, p->name, num);
+     p->trapframe->a0 = -1;
+   }
++
++
+ }
+diff --git a/kernel/syscall.h b/kernel/syscall.h
+index bc5f356..cda4663 100644
+--- a/kernel/syscall.h
++++ b/kernel/syscall.h
+@@ -20,3 +20,11 @@
+ #define SYS_link   19
+ #define SYS_mkdir  20
+ #define SYS_close  21
++#define SYS_getuid 22
++#define SYS_trace 23
++#define SYS_info 24
++#define SYS_setLastCommand 25
++#define SYS_getLastCommand 26
++#define SYS_acquireUserLock 27
++#define SYS_releaseUserLock 28
++#define SYS_getNthLastCommand 29
+diff --git a/kernel/sysfile.c b/kernel/sysfile.c
+index 16b668c..d99a1a8 100644
+--- a/kernel/sysfile.c
++++ b/kernel/sysfile.c
+@@ -15,6 +15,7 @@
+ #include "sleeplock.h"
+ #include "file.h"
+ #include "fcntl.h"
++#include "syscall.h"
+ 
+ // Fetch the nth word-sized system call argument as a file descriptor
+ // and return both the descriptor and the corresponding struct file.
+@@ -56,6 +57,12 @@ sys_dup(void)
+ {
+   struct file *f;
+   int fd;
++  int n;
++  argint(0,&n);
++  struct proc *p = myproc();
++  if(p->sys_call_num==SYS_dup){
++    printf("%d",n);
++  }
+ 
+   if(argfd(0, 0, &f) < 0)
+     return -1;
+@@ -69,11 +76,15 @@ uint64
+ sys_read(void)
+ {
+   struct file *f;
+-  int n;
++  int n,m;
+   uint64 p;
+-
++  argint(0,&m);
+   argaddr(1, &p);
+   argint(2, &n);
++  struct proc *pt = myproc();
++  if(pt->sys_call_num==SYS_read){
++    printf("%d , %p , %d",m,(void*)p,n);
++  }
+   if(argfd(0, 0, &f) < 0)
+     return -1;
+   return fileread(f, p, n);
+@@ -83,11 +94,16 @@ uint64
+ sys_write(void)
+ {
+   struct file *f;
+-  int n;
++  int n,m;
+   uint64 p;
+   
++  argint(0,&m);
+   argaddr(1, &p);
+   argint(2, &n);
++  struct proc *pt = myproc();
++  if(pt->sys_call_num==SYS_write){
++    printf("%d , %p , %d",m,(void*)p,n);
++  }
+   if(argfd(0, 0, &f) < 0)
+     return -1;
+ 
+@@ -100,6 +116,14 @@ sys_close(void)
+   int fd;
+   struct file *f;
+ 
++  int n;
++  argint(0,&n);
++  struct proc *p = myproc();
++
++  if(p->sys_call_num==SYS_close){
++    printf("%d",n);
++  }
++
+   if(argfd(0, &fd, &f) < 0)
+     return -1;
+   myproc()->ofile[fd] = 0;
+@@ -113,6 +137,12 @@ sys_fstat(void)
+   struct file *f;
+   uint64 st; // user pointer to struct stat
+ 
++  int n;
++  argint(0,&n);
++  struct proc *p = myproc();
++  if(p->sys_call_num==SYS_fstat){
++    printf("%d , %p",n,p);
++  }
+   argaddr(1, &st);
+   if(argfd(0, 0, &f) < 0)
+     return -1;
+@@ -128,6 +158,10 @@ sys_link(void)
+ 
+   if(argstr(0, old, MAXPATH) < 0 || argstr(1, new, MAXPATH) < 0)
+     return -1;
++  struct proc *p = myproc();
++  if(p->sys_call_num==SYS_link){
++    printf("%s , %s",old,new);
++  }
+ 
+   begin_op();
+   if((ip = namei(old)) == 0){
+@@ -196,6 +230,11 @@ sys_unlink(void)
+   if(argstr(0, path, MAXPATH) < 0)
+     return -1;
+ 
++  struct proc *p = myproc();
++  if(p->sys_call_num==SYS_unlink){
++    printf("%s",path);
++  }
++
+   begin_op();
+   if((dp = nameiparent(path, name)) == 0){
+     end_op();
+@@ -314,6 +353,11 @@ sys_open(void)
+   if((n = argstr(0, path, MAXPATH)) < 0)
+     return -1;
+ 
++  struct proc *p = myproc();
++  if(p->sys_call_num==SYS_open){
++    printf("%s , %d",path, omode);
++  }
++
+   begin_op();
+ 
+   if(omode & O_CREATE){
+@@ -381,6 +425,10 @@ sys_mkdir(void)
+     end_op();
+     return -1;
+   }
++  struct proc *p = myproc();
++  if(p->sys_call_num==SYS_mkdir){
++    printf(" %s",path);
++  }
+   iunlockput(ip);
+   end_op();
+   return 0;
+@@ -401,6 +449,10 @@ sys_mknod(void)
+     end_op();
+     return -1;
+   }
++  struct proc *p = myproc();
++  if(p->sys_call_num==SYS_mknod){
++    printf("%s , %d , %d",path,major,minor);
++  }
+   iunlockput(ip);
+   end_op();
+   return 0;
+@@ -418,6 +470,10 @@ sys_chdir(void)
+     end_op();
+     return -1;
+   }
++
++  if(p->sys_call_num==SYS_chdir){
++    printf("%s ",path);
++  }
+   ilock(ip);
+   if(ip->type != T_DIR){
+     iunlockput(ip);
+@@ -442,6 +498,10 @@ sys_exec(void)
+   if(argstr(0, path, MAXPATH) < 0) {
+     return -1;
+   }
++  struct proc *p = myproc();
++  if(p->sys_call_num==SYS_exec){
++    printf("%s , %p ",path,(void*)uargv);
++  }
+   memset(argv, 0, sizeof(argv));
+   for(i=0;; i++){
+     if(i >= NELEM(argv)){
+@@ -483,6 +543,10 @@ sys_pipe(void)
+   struct proc *p = myproc();
+ 
+   argaddr(0, &fdarray);
++
++  if(p->sys_call_num==SYS_pipe){
++    printf(" %p ",(void*)fdarray);
++  }
+   if(pipealloc(&rf, &wf) < 0)
+     return -1;
+   fd0 = -1;
+diff --git a/kernel/sysproc.c b/kernel/sysproc.c
+index 3b4d5bd..e93f2c1 100644
+--- a/kernel/sysproc.c
++++ b/kernel/sysproc.c
+@@ -5,12 +5,26 @@
+ #include "memlayout.h"
+ #include "spinlock.h"
+ #include "proc.h"
++#include "task.h"
++#include "syscall.h"
++
++extern struct spinlock user_lock;
++extern struct spinlock shared_lock;
++
+ 
+ uint64
+ sys_exit(void)
+ {
+   int n;
+   argint(0, &n);
++ // printf("%d",n);
++ struct proc *p = myproc();
++  if(p->sys_call_num==SYS_exit){
++    printf("%d) ,return value: 0\n",n);
++  }
++
++  p->sys_call_num=0;
++
+   exit(n);
+   return 0;  // not reached
+ }
+@@ -32,6 +46,11 @@ sys_wait(void)
+ {
+   uint64 p;
+   argaddr(0, &p);
++  struct proc *pt = myproc();
++   if(pt->sys_call_num==SYS_wait){
++    printf("%p",(void*)p);
++  }
++  //printf("%p",p);
+   return wait(p);
+ }
+ 
+@@ -42,6 +61,11 @@ sys_sbrk(void)
+   int n;
+ 
+   argint(0, &n);
++  struct proc *p = myproc();
++  if(p->sys_call_num==SYS_sbrk){
++    printf("%d",n);
++  }
++ // prinf("%d",n);
+   addr = myproc()->sz;
+   if(growproc(n) < 0)
+     return -1;
+@@ -55,6 +79,11 @@ sys_sleep(void)
+   uint ticks0;
+ 
+   argint(0, &n);
++  struct proc *p = myproc();
++  if(p->sys_call_num==SYS_sleep){
++    printf("%d",n);
++  }
++  //printf("%d",n);
+   if(n < 0)
+     n = 0;
+   acquire(&tickslock);
+@@ -76,6 +105,11 @@ sys_kill(void)
+   int pid;
+ 
+   argint(0, &pid);
++  struct proc *p = myproc();
++  if(p->sys_call_num==SYS_kill){
++    printf("%d",pid);
++  }
++  //printf("%d",pid);
+   return kill(pid);
+ }
+ 
+@@ -91,3 +125,68 @@ sys_uptime(void)
+   release(&tickslock);
+   return xticks;
+ }
++
++uint64
++sys_getuid(void)
++{
++  //printf("I am in sysproc\n");
++  return getuid();
++}
++
++uint64 sys_trace(void){
++  int n;
++  argint(0, &n);
++  trace(n);
++  return 0;
++}
++uint64 sys_info(void){
++
++  uint64 userptr;
++  argaddr(0,&userptr);
++  return info(userptr);
++
++ }
++char last_command[100];
++char all_command[100][100];
++int count=0;
++
++uint64 sys_setLastCommand(void){
++
++  char command[100];
++  if(argstr(0,command,100)<0)
++    return -1;
++  acquire(&shared_lock);
++  safestrcpy(last_command,command,sizeof(command));
++  safestrcpy(all_command[count%100],command,100);
++  count++;
++  release(&shared_lock);
++
++  return 0;
++}
++uint64 sys_getLastCommand(void){
++  uint64 addr;
++  argaddr(0,&addr);
++  copyout(myproc()->pagetable,addr,(char *)&last_command,sizeof(last_command));
++  return 0;
++
++}
++uint64 sys_getNthLastCommand(void){
++  uint64 addr;
++  argaddr(0,&addr);
++  int n;
++  argint(1,&n);
++  copyout(myproc()->pagetable,addr,(char *)&all_command[count-n],100);
++  return 0;
++
++
++
++}
++
++uint64 sys_acquireUserLock(void){
++  acquire(&user_lock);
++  return 0;
++}
++uint64 sys_releaseUserLock(void){
++  release(&user_lock);
++  return 0;
++}
+\ No newline at end of file
+diff --git a/kernel/task.h b/kernel/task.h
+new file mode 100644
+index 0000000..45a7478
+--- /dev/null
++++ b/kernel/task.h
+@@ -0,0 +1,8 @@
++//for the task 2 i have added it
++struct procInfo {
++  int activeProcess;
++  int totalProcess;
++  int memsize;
++  int totalMemsize;
++
++};
+\ No newline at end of file
+diff --git a/user/load.c b/user/load.c
+new file mode 100644
+index 0000000..8ab00f5
+--- /dev/null
++++ b/user/load.c
+@@ -0,0 +1,57 @@
++
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "kernel/task.h"
++#include "user/user.h"
++
++int main(int argc, char *argv[]) {
++
++
++    int childCount = atoi(argv[1]);
++    int allocationAmount = atoi(argv[2]);
++    int i;
++    int pid;
++    int parentPid=getpid();
++    printf("Parent going to sleep.\n");
++
++    for (i = 0; i < childCount; i++) {
++         pid = fork();
++        if (pid < 0) {
++            printf("fork failed.\n");
++        } else if (pid == 0) {
++            //acquireUserLock();
++            printf("Child is created.\n");
++            char *mem = malloc(allocationAmount);
++            if (mem == 0) {
++                printf("Memory allocation has failed.\n");
++            }
++            printf("Child allocated %d bytes.\n", allocationAmount);
++          // releaseUserLock();
++            while(1);
++        }
++       sleep(50);
++    }
++
++    sleep(100) ;
++    //printf("yes i am in");
++
++    struct procInfo *in;
++    in=malloc(sizeof(struct procInfo));
++    if (info((uint64)in) < 0) {
++        printf("the new System call info is failed.\n");
++    }
++
++    if(parentPid==getpid()){
++        printf("Parent wake up.\n");
++        printf("Current system information:\n");
++        printf("Processes: %d/%d\n", in->activeProcess, in->totalProcess);
++        int memory=(in->memsize)/(1024*1024);
++        int integer=(in->memsize*10) / (1024*1024);
++        int floating=(integer-memory*10);
++        printf("RAM: %d.%d/%d MB\n", memory,floating, in->totalMemsize/(1024*1024));
++    }
++    free(in);
++    exit(0);
++
++
++}
+diff --git a/user/myprog.c b/user/myprog.c
+new file mode 100644
+index 0000000..d9514b8
+--- /dev/null
++++ b/user/myprog.c
+@@ -0,0 +1,18 @@
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "user/user.h"
++
++
++int main()
++{
++   printf("hello world\n");
++   char buf[10];
++   gets(buf, 9);
++   int num = atoi(buf);
++
++
++   printf("%d^2 = %d\n", num, num * num);
++
++
++   return 0;
++}
+diff --git a/user/printuid.c b/user/printuid.c
+new file mode 100644
+index 0000000..c5cffbf
+--- /dev/null
++++ b/user/printuid.c
+@@ -0,0 +1,15 @@
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "user/user.h"
++
++
++int main()
++{
++   int uid = getuid();
++
++
++   printf("%d\n", uid);
++
++
++   return 0;
++}
+diff --git a/user/sh.c b/user/sh.c
+index 836ebcb..62f7324 100644
+--- a/user/sh.c
++++ b/user/sh.c
+@@ -147,7 +147,7 @@ main(void)
+ {
+   static char buf[100];
+   int fd;
+-
++  char lastCmd[100];
+   // Ensure that three file descriptors are open.
+   while((fd = open("console", O_RDWR)) >= 0){
+     if(fd >= 3){
+@@ -165,6 +165,26 @@ main(void)
+         fprintf(2, "cannot cd %s\n", buf+3);
+       continue;
+     }
++    if(strcmp(buf,"!!\n") == 0){
++      if(getLastCommand(lastCmd,sizeof(lastCmd))<0)
++      {
++        continue;
++      }
++      strcpy(buf,lastCmd);
++      printf("%s",buf);
++    }
++    else if(buf[0]=='!' && buf[1]=='!'){
++
++      if(getNthLastCommand(lastCmd,atoi(&buf[3]))<0)
++        {
++          continue;
++        }
++      strcpy(buf,lastCmd);
++      printf("%s",buf);
++
++    }
++    setLastCommand(buf);
++
+     if(fork1() == 0)
+       runcmd(parsecmd(buf));
+     wait(0);
+diff --git a/user/trace.c b/user/trace.c
+new file mode 100644
+index 0000000..3dd9b4c
+--- /dev/null
++++ b/user/trace.c
+@@ -0,0 +1,27 @@
++#include "kernel/param.h"
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "user/user.h"
++
++int
++main(int argc, char *argv[])
++{
++  int i;
++  char *nargv[MAXARG];
++
++  if(argc < 3 || (argv[1][0] < '0' || argv[1][0] > '9')){
++    fprintf(2, "Usage: %s sys_call_num command\n", argv[0]);
++    exit(1);
++  }
++
++  if (trace(atoi(argv[1])) < 0) {
++    fprintf(2, "%s: trace failed\n", argv[0]);
++    exit(1);
++  }
++
++  for(i = 2; i < argc && i < MAXARG; i++){
++    nargv[i-2] = argv[i];
++  }
++  exec(nargv[0], nargv);
++  exit(0);
++}
+diff --git a/user/user.h b/user/user.h
+index 04013ca..2f32f8c 100644
+--- a/user/user.h
++++ b/user/user.h
+@@ -22,6 +22,17 @@ int getpid(void);
+ char* sbrk(int);
+ int sleep(int);
+ int uptime(void);
++int getuid(void);
++int trace(int);
++int info(uint64);
++void setLastCommand(const char*);
++int getLastCommand(char* ,int );
++int acquireUserLock(void);
++int releaseUserLock(void);
++int getNthLastCommand(char *,int);
++
++
++
+ 
+ // ulib.c
+ int stat(const char*, struct stat*);
+diff --git a/user/usys.pl b/user/usys.pl
+index 01e426e..47f6a0e 100755
+--- a/user/usys.pl
++++ b/user/usys.pl
+@@ -36,3 +36,11 @@ entry("getpid");
+ entry("sbrk");
+ entry("sleep");
+ entry("uptime");
++entry("getuid");
++entry("trace");
++entry("info");
++entry("setLastCommand");
++entry("getLastCommand");
++entry("acquireUserLock");
++entry("releaseUserLock");
++entry("getNthLastCommand");

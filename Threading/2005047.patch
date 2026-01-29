@@ -1,0 +1,817 @@
+diff --git a/Makefile b/Makefile
+index 62fd0f8..0da83ea 100644
+--- a/Makefile
++++ b/Makefile
+@@ -139,6 +139,7 @@ UPROGS=\
+ 	$U/_grind\
+ 	$U/_wc\
+ 	$U/_zombie\
++	$U/_threads\
+ 
+ fs.img: mkfs/mkfs README $(UPROGS)
+ 	mkfs/mkfs fs.img README $(UPROGS)
+diff --git a/kernel/defs.h b/kernel/defs.h
+index d1b6bb9..537afee 100644
+--- a/kernel/defs.h
++++ b/kernel/defs.h
+@@ -106,6 +106,11 @@ void            yield(void);
+ int             either_copyout(int user_dst, uint64 dst, void *src, uint64 len);
+ int             either_copyin(void *dst, int user_src, uint64 src, uint64 len);
+ void            procdump(void);
++int             thread_create(uint64,uint64, uint64 );
++int             thread_join(int);
++void            thread_exit(void);
++void            thread_freepagetable(pagetable_t , uint64);
++
+ 
+ // swtch.S
+ void            swtch(struct context*, struct context*);
+@@ -174,6 +179,10 @@ int             copyout(pagetable_t, uint64, char *, uint64);
+ int             copyin(pagetable_t, char *, uint64, uint64);
+ int             copyinstr(pagetable_t, char *, uint64, uint64);
+ 
++void            uvmthreadfree(pagetable_t, uint64);
++int             uvmmirror(pagetable_t, pagetable_t, uint64);
++int             uvmthreadmirror(pagetable_t , pagetable_t , uint64 , uint64 );
++
+ // plic.c
+ void            plicinit(void);
+ void            plicinithart(void);
+diff --git a/kernel/proc.c b/kernel/proc.c
+index 58a8a0b..47830d5 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -26,6 +26,12 @@ extern char trampoline[]; // trampoline.S
+ // must be acquired before any p->lock.
+ struct spinlock wait_lock;
+ 
++   //newly added//
++int nextmemid = 1;
++struct spinlock memid_lock;
++struct spinlock memlock[NPROC];
++
++
+ // Allocate a page for each process's kernel stack.
+ // Map it high in memory, followed by an invalid
+ // guard page.
+@@ -51,8 +57,11 @@ procinit(void)
+   
+   initlock(&pid_lock, "nextpid");
+   initlock(&wait_lock, "wait_lock");
++  initlock(&wait_lock, "memid_lock");//so that one process at a time can increase it//
++  int j=0;
+   for(p = proc; p < &proc[NPROC]; p++) {
+       initlock(&p->lock, "proc");
++      initlock(&memlock[j++], "memlock");
+       p->state = UNUSED;
+       p->kstack = KSTACK((int) (p - proc));
+   }
+@@ -102,6 +111,17 @@ allocpid()
+   return pid;
+ }
+ 
++int allocmemid()
++{
++  int memid;
++  acquire(&memid_lock);
++  memid = nextpid;
++  nextmemid = nextmemid + 1;
++  release(&memid_lock);
++
++  return memid;
++}
++
+ // Look in the process table for an UNUSED proc.
+ // If found, initialize state required to run in the kernel,
+ // and return with p->lock held.
+@@ -110,18 +130,22 @@ static struct proc*
+ allocproc(void)
+ {
+   struct proc *p;
+-
++  int j=0;
+   for(p = proc; p < &proc[NPROC]; p++) {
+     acquire(&p->lock);
+     if(p->state == UNUSED) {
++      p->isThread=0;
++      p->memlock=memlock[j];
+       goto found;
+     } else {
+       release(&p->lock);
+     }
++    j++;
+   }
+   return 0;
+ 
+ found:
++  p->memId=allocmemid();
+   p->pid = allocpid();
+   p->state = USED;
+ 
+@@ -158,8 +182,14 @@ freeproc(struct proc *p)
+   if(p->trapframe)
+     kfree((void*)p->trapframe);
+   p->trapframe = 0;
+-  if(p->pagetable)
+-    proc_freepagetable(p->pagetable, p->sz);
++  if(p->pagetable){
++    if(p->isThread==1)
++      thread_freepagetable(p->pagetable,p->sz);
++    else
++      proc_freepagetable(p->pagetable, p->sz);
++  }
++  p->isThread=0;
++  p->memId=0;//considering the ideal case where the thread is not exit is not before its parent process//
+   p->pagetable = 0;
+   p->sz = 0;
+   p->pid = 0;
+@@ -215,6 +245,14 @@ proc_freepagetable(pagetable_t pagetable, uint64 sz)
+   uvmfree(pagetable, sz);
+ }
+ 
++void
++thread_freepagetable(pagetable_t pagetable, uint64 sz)
++{
++  uvmunmap(pagetable, TRAMPOLINE, 1, 0);
++  uvmunmap(pagetable, TRAPFRAME, 1, 0);
++  uvmthreadfree(pagetable, sz);
++}
++
+ // a user program that calls exec("/init")
+ // assembled from ../user/initcode.S
+ // od -t xC ../user/initcode
+@@ -259,18 +297,43 @@ userinit(void)
+ int
+ growproc(int n)
+ {
+-  uint64 sz;
++  uint64 sz,tsz;
++  struct proc *pp;
+   struct proc *p = myproc();
+-
++  printf("yes\n");
++  acquire(&p->memlock);
+   sz = p->sz;
++  tsz=p->sz;
+   if(n > 0){
+     if((sz = uvmalloc(p->pagetable, sz, sz + n, PTE_W)) == 0) {
++      release(&p->memlock);
+       return -1;
+     }
+   } else if(n < 0){
+     sz = uvmdealloc(p->pagetable, sz, sz + n);
+   }
++  //if it enters somehow in the region where heap  page  is not allocated....It's a corner case....//
++  if(sz == 0){
++    p->sz=tsz;
++    release(&p->memlock);
++    return -1;
++  }
+   p->sz = sz;
++  for(pp = proc; pp < &proc[NPROC]; pp++){
++    acquire(&pp->lock);
++    if(pp!=p && pp->memId==p->memId){
++      if(n>0){
++        uvmthreadmirror(p->pagetable, pp->pagetable, tsz,sz);
++      }
++      else{
++        uvmunmap(p->pagetable, PGROUNDUP(sz), PGROUNDUP(tsz)-PGROUNDUP(sz)/PGSIZE, 0);
++      }
++      pp->sz=sz;
++    }
++    release(&pp->lock);
++  }
++
++  release(&p->memlock);
+   return 0;
+ }
+ 
+@@ -289,11 +352,13 @@ fork(void)
+   }
+ 
+   // Copy user memory from parent to child.
++  acquire(&p->memlock);
+   if(uvmcopy(p->pagetable, np->pagetable, p->sz) < 0){
+     freeproc(np);
+     release(&np->lock);
+     return -1;
+   }
++  release(&p->memlock);
+   np->sz = p->sz;
+ 
+   // copy saved user registers.
+@@ -686,3 +751,159 @@ procdump(void)
+     printf("\n");
+   }
+ }
++
++int thread_create(uint64 fcn, uint64 arg, uint64 stack)
++{
++  int i, pid;
++  struct proc *np; //just like the child process(but it is a thread)
++  struct proc *p = myproc();
++  uint64 ra = 0xffffffff;
++  uint64 sp = stack + PGSIZE;
++
++  // Allocate process.
++  if((np = allocproc()) == 0){
++    return -1;
++  }
++  np->isThread = 1;
++  // Copy user memory from parent to child.
++  //the lock is here so that only one thread create can be performed here//
++  acquire(&p->memlock);
++  if(uvmmirror(p->pagetable, np->pagetable, p->sz) < 0){
++    freeproc(np);
++    release(&np->lock);
++    return -1;
++  }
++ 
++
++
++ 
++  np->memId = p->memId;
++  np->memlock = p->memlock;
++  np->sz = p->sz;
++
++  // copy saved user registers.
++  *(np->trapframe) = *(p->trapframe);
++
++
++  sp-=sizeof(uint64);
++  sp-=sp%16;
++
++  copyout(np->pagetable,sp, (char *)(&ra), sizeof(uint64));
++
++  np->trapframe->ra=ra;
++  np->trapframe->epc = fcn;
++  np->trapframe->a0 = arg;
++  np->trapframe->sp = sp;
++
++  release(&p->memlock);
++  // increment reference counts on open file descriptors.
++  for(i = 0; i < NOFILE; i++)
++    if(p->ofile[i])
++      np->ofile[i] = filedup(p->ofile[i]);
++  np->cwd = idup(p->cwd);
++
++  safestrcpy(np->name, p->name, sizeof(p->name));
++
++  pid = np->pid;
++  
++
++  release(&np->lock);
++
++  acquire(&wait_lock);
++  np->parent = p;  //assuming that no thread creation will be performed in the thread funtion//no nested thread//
++  release(&wait_lock);
++
++  acquire(&np->lock);
++  np->state = RUNNABLE;
++  release(&np->lock);
++
++  return pid;
++}
++
++
++//to check that the main process is not exit before a thread exit//so similar to wait funtion//
++int thread_join(int thread_id)
++{
++  struct proc *pp;
++  int havekids, pid;
++  struct proc *p = myproc();
++
++  acquire(&wait_lock);
++
++  for(;;){
++    // Scan through table looking for exited children.
++    havekids = 0;
++    for(pp = proc; pp < &proc[NPROC]; pp++){
++      if(pp->parent == p && pp->pid == thread_id && pp->isThread){
++        // make sure the child isn't still in exit() or swtch().
++        acquire(&pp->lock);
++        acquire(&p->memlock);//AS i am accessing the shared memory so we need a memory lock here//
++
++        havekids = 1;
++        if(pp->state == ZOMBIE){
++          // Found one.
++          pid = p->pid;
++          freeproc(pp);
++          release(&pp->lock);
++          release(&p->memlock);
++          release(&wait_lock);
++          return pid;
++        }
++        release(&pp->lock);
++        release(&p->memlock);
++      }
++    }
++
++    // No point waiting if we don't have any children.
++    if(!havekids || killed(p)){
++      release(&wait_lock);
++      return -1;
++    }
++
++    // Wait for a child to exit.
++    sleep(p, &wait_lock);  //DOC: wait-sleep
++  }
++}
++
++
++
++void thread_exit(void)
++{
++  struct proc *p = myproc();
++
++  if(p == initproc)
++    panic("thread init is exiting");
++  
++  // Close all open files.
++  for(int fd = 0; fd < NOFILE; fd++){
++    if(p->ofile[fd]){
++      struct file *f = p->ofile[fd];
++      fileclose(f);
++      p->ofile[fd] = 0;
++    }
++  }
++
++  begin_op();
++  iput(p->cwd);
++  end_op();
++  p->cwd = 0;
++
++  acquire(&wait_lock);
++
++  // Give any children to init.
++  reparent(p);
++
++  // Parent might be sleeping in wait().
++  wakeup(p->parent);
++
++  acquire(&p->lock);
++
++  p->xstate = 0;
++  p->state = ZOMBIE;
++
++  release(&wait_lock);
++
++  // Jump into the scheduler, never to return.
++  sched();
++  panic("zombie exit");
++}
+\ No newline at end of file
+diff --git a/kernel/proc.h b/kernel/proc.h
+index d021857..fc496db 100644
+--- a/kernel/proc.h
++++ b/kernel/proc.h
+@@ -104,4 +104,8 @@ struct proc {
+   struct file *ofile[NOFILE];  // Open files
+   struct inode *cwd;           // Current directory
+   char name[16];               // Process name (debugging)
++
++  struct spinlock memlock;
++  int isThread;
++  int memId;
+ };
+diff --git a/kernel/syscall.c b/kernel/syscall.c
+index ed65409..25a0c50 100644
+--- a/kernel/syscall.c
++++ b/kernel/syscall.c
+@@ -101,6 +101,10 @@ extern uint64 sys_unlink(void);
+ extern uint64 sys_link(void);
+ extern uint64 sys_mkdir(void);
+ extern uint64 sys_close(void);
++extern uint64 sys_thread_create(void);
++extern uint64 sys_thread_join(void);
++extern uint64 sys_thread_exit(void);
++
+ 
+ // An array mapping syscall numbers from syscall.h
+ // to the function that handles the system call.
+@@ -126,6 +130,9 @@ static uint64 (*syscalls[])(void) = {
+ [SYS_link]    sys_link,
+ [SYS_mkdir]   sys_mkdir,
+ [SYS_close]   sys_close,
++[SYS_thread_create]   sys_thread_create,
++[SYS_thread_join]   sys_thread_join,
++[SYS_thread_exit]   sys_thread_exit,
+ };
+ 
+ void
+diff --git a/kernel/syscall.h b/kernel/syscall.h
+index bc5f356..e66c206 100644
+--- a/kernel/syscall.h
++++ b/kernel/syscall.h
+@@ -20,3 +20,6 @@
+ #define SYS_link   19
+ #define SYS_mkdir  20
+ #define SYS_close  21
++#define SYS_thread_create  22
++#define SYS_thread_join  23
++#define SYS_thread_exit  24
+diff --git a/kernel/sysproc.c b/kernel/sysproc.c
+index 3b4d5bd..7f0fd38 100644
+--- a/kernel/sysproc.c
++++ b/kernel/sysproc.c
+@@ -91,3 +91,28 @@ sys_uptime(void)
+   release(&tickslock);
+   return xticks;
+ }
++
++uint64
++sys_thread_create(void)
++{
++  uint64 fcn,arg,stack;
++  argaddr(0,&fcn);
++  argaddr(1,&arg);
++  argaddr(2,&stack);
++  return thread_create(fcn,arg,stack);
++}
++
++uint64
++sys_thread_join(void)
++{
++  int thread_id;
++  argint(0,&thread_id);
++  return thread_join(thread_id);
++}
++
++uint64
++sys_thread_exit(void)
++{
++  thread_exit();
++  return 0;
++}
+\ No newline at end of file
+diff --git a/kernel/vm.c b/kernel/vm.c
+index 5c31e87..6ea5904 100644
+--- a/kernel/vm.c
++++ b/kernel/vm.c
+@@ -293,6 +293,15 @@ freewalk(pagetable_t pagetable)
+   kfree((void*)pagetable);
+ }
+ 
++void
++uvmthreadfree(pagetable_t pagetable, uint64 sz)
++{
++  if(sz > 0)
++    uvmunmap(pagetable, 0, PGROUNDUP(sz)/PGSIZE, 0);
++  freewalk(pagetable);
++}
++
++
+ // Free user memory pages,
+ // then free page-table pages.
+ void
+@@ -449,3 +458,57 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
+     return -1;
+   }
+ }
++
++
++int uvmmirror(pagetable_t old, pagetable_t new, uint64 sz)
++{
++  pte_t *pte;
++  uint64 pa, i;
++  uint flags;
++
++  for(i = 0; i < sz; i += PGSIZE){
++    if((pte = walk(old, i, 0)) == 0)
++      panic("uvmcopy: pte should exist");
++    if((*pte & PTE_V) == 0)
++      panic("uvmcopy: page not present");
++    pa = PTE2PA(*pte);
++    flags = PTE_FLAGS(*pte);
++    if(mappages(new, i, PGSIZE, (uint64)pa, flags) != 0){
++      goto err;
++    }
++  }
++  return 0;
++
++ err:
++  uvmunmap(new, 0, i / PGSIZE, 1);
++  return -1;
++}
++
++int uvmthreadmirror(pagetable_t old, pagetable_t new, uint64 sz, uint64 nsz)
++{
++  pte_t *pte;
++  uint64 pa, i;
++  uint flags;
++  //char *mem;
++  printf("yes\n");
++  for(i = PGROUNDUP(sz); i < nsz; i += PGSIZE){
++    if((pte = walk(old, i, 0)) == 0)
++      panic("uvmcopy: pte should exist");
++    if((*pte & PTE_V) == 0)
++      panic("uvmcopy: page not present");
++    pa = PTE2PA(*pte);
++    flags = PTE_FLAGS(*pte);
++    /*if((mem = kalloc()) == 0)
++      goto err;
++    memmove(mem, (char*)pa, PGSIZE);*/
++    if(mappages(new, i, PGSIZE, (uint64)pa, flags) != 0){
++      //kfree(mem);
++      goto err;
++    }
++  }
++  return 0;
++
++ err:
++  uvmunmap(new, 0, i / PGSIZE, 1);
++  return -1;
++}
+diff --git a/user/threadlock.c b/user/threadlock.c
+new file mode 100644
+index 0000000..354f99b
+--- /dev/null
++++ b/user/threadlock.c
+@@ -0,0 +1,113 @@
++#include "kernel/memlayout.h"
++#include "threadlock.h"
++#include "kernel/riscv.h"
++
++
++// Check whether this proc is holding the lock.
++// Interrupts must be off.
++// int
++// holding(struct thread_spinlock *lk)
++// {
++//   int r;
++//   r = (lk->locked && lk->pid == getpid());
++//   return r;
++// }
++
++void thread_spin_init(struct thread_spinlock *lk)
++{
++    lk->locked = 0;
++    lk->pid = 0;
++}
++
++void thread_spin_lock(struct thread_spinlock *lk)
++{
++    // if(holding(lk))
++    // printf("panic-acquire");
++    //panic("acquire");
++
++  // On RISC-V, sync_lock_test_and_set turns into an atomic swap:
++  //   a5 = 1
++  //   s1 = &lk->locked
++  //   amoswap.w.aq a5, a5, (s1)
++  while(__sync_lock_test_and_set(&lk->locked, 1) != 0)
++    ;
++
++  // Tell the C compiler and the processor to not move loads or stores
++  // past this point, to ensure that the critical section's memory
++  // references happen strictly after the lock is acquired.
++  // On RISC-V, this emits a fence instruction.
++  __sync_synchronize();
++
++  // Record info about lock acquisition for holding() and debugging.
++  lk->pid = getpid();
++}
++
++void thread_spin_unlock(struct thread_spinlock *lk)
++{
++//     if(!holding(lk))
++//     printf("panic-release");
++    //panic("release");
++
++    lk->pid = 0;
++
++    // Tell the C compiler and the CPU to not move loads or stores
++    // past this point, to ensure that all the stores in the critical
++    // section are visible to other CPUs before the lock is released,
++    // and that loads in the critical section occur strictly before
++    // the lock is released.
++    // On RISC-V, this emits a fence instruction.
++    __sync_synchronize();
++
++    // Release the lock, equivalent to lk->locked = 0.
++    // This code doesn't use a C assignment, since the C standard
++    // implies that an assignment might be implemented with
++    // multiple store instructions.
++    // On RISC-V, sync_lock_release turns into an atomic swap:
++    //   s1 = &lk->locked
++    //   amoswap.w zero, zero, (s1)
++    __sync_lock_release(&lk->locked);
++}
++
++void thread_mutex_init(struct thread_mutex *m)
++{
++    m->locked = 0;
++    m->pid = 0;
++}
++
++void thread_mutex_lock(struct thread_mutex *m)
++{
++  while(__sync_lock_test_and_set(&m->locked, 1) != 0)
++    sleep(1);
++    // Tell the C compiler and the processor to not move loads or stores
++  // past this point, to ensure that the critical section's memory
++  // references happen strictly after the lock is acquired.
++  // On RISC-V, this emits a fence instruction.
++  __sync_synchronize();
++
++  // Record info about lock acquisition for holding() and debugging.
++  m->pid = getpid();
++}
++
++void
++thread_mutex_unlock(struct thread_mutex *m)
++{
++
++  m->pid = 0;
++
++  // Tell the C compiler and the CPU to not move loads or stores
++  // past this point, to ensure that all the stores in the critical
++  // section are visible to other CPUs before the lock is released,
++  // and that loads in the critical section occur strictly before
++  // the lock is released.
++  // On RISC-V, this emits a fence instruction.
++  __sync_synchronize();
++
++  // Release the lock, equivalent to lk->locked = 0.
++  // This code doesn't use a C assignment, since the C standard
++  // implies that an assignment might be implemented with
++  // multiple store instructions.
++  // On RISC-V, sync_lock_release turns into an atomic swap:
++  //   s1 = &lk->locked
++  //   amoswap.w zero, zero, (s1)
++  __sync_lock_release(&m->locked);
++}
+\ No newline at end of file
+diff --git a/user/threadlock.h b/user/threadlock.h
+new file mode 100644
+index 0000000..3f8e840
+--- /dev/null
++++ b/user/threadlock.h
+@@ -0,0 +1,16 @@
++#include "kernel/types.h"
++struct thread_spinlock
++{
++    uint8 locked; // Is the lock held?
++
++    // For debugging:
++    int pid; // The proc holding the lock.
++};
++
++struct thread_mutex
++{
++    uint8 locked; // Is the lock held?
++
++    // For debugging:
++    int pid; // The proc holding the lock.
++};
+\ No newline at end of file
+diff --git a/user/threads.c b/user/threads.c
+new file mode 100644
+index 0000000..19fa97e
+--- /dev/null
++++ b/user/threads.c
+@@ -0,0 +1,118 @@
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "user/user.h"
++#include "user/threadlock.c"
++
++struct balance {
++    char name[32];
++    int amount;
++};
++
++volatile int total_balance = 0;
++struct thread_spinlock lock;
++struct thread_mutex mlock;
++
++volatile unsigned int delay (unsigned int d) {
++   unsigned int i; 
++   for (i = 0; i < d; i++) {
++       __asm volatile( "nop" ::: );
++   }
++
++   return i;   
++}
++
++void do_work(void *arg){
++    int i; 
++    int old;
++   
++    struct balance *b = (struct balance*) arg;
++    thread_spin_lock(&lock);
++    // void *s=malloc(4096);
++    // printf("Allocated at heap at first%p\n", s);
++    // void *s3=malloc(4096);
++    // printf("Allocated at heap at second%p\n", s3);
++    printf( "Starting do_work: s:%s\n", b->name);
++    thread_spin_unlock(&lock);
++    for (i = 0; i < b->amount; i++) { 
++        // lock and mlock will be implemented by you.
++         //thread_spin_lock(&lock);
++        thread_mutex_lock(&mlock);
++         old = total_balance;
++        
++         delay(100000);
++	 // if(old != total_balance)  printf("we will miss an update. old: %d total_balance: %d\n", old, total_balance);
++         total_balance = old + 1;
++         //thread_spin_unlock(&lock);
++          thread_mutex_unlock(&mlock);
++
++    }
++    thread_spin_lock(&lock);
++    printf( "Done s:%s\n", b->name);
++    thread_spin_unlock(&lock);
++
++    thread_exit();
++    return;
++}
++
++// void do_work(void *arg) {
++//     int i;
++//     int old;
++//     struct balance *b = (struct balance *)arg;
++   
++//     void *tmp = malloc(6* PGSIZE);
++
++   
++
++//     printf("Starting do_work: s:%s\n", b->name);
++//      //struct balance *b = (struct balance *)arg;
++   
++//     for (i = 0; i < b->amount; i++) {
++
++//         thread_mutex_lock(&mlock);
++
++//         old = total_balance;
++//         delay(10);
++//         if (old != total_balance) {
++//             printf("We missed an update. old: %d, total_balance: %d\n", old, total_balance);
++//         }
++//         total_balance = old + 1;
++
++//         thread_mutex_unlock(&mlock);
++//     }
++
++//     printf("Done s:%s\n", b->name);
++
++    ///free(tmp);
++
++//     thread_exit();
++//     return;
++// }
++
++int main(int argc, char *argv[]) {
++  thread_mutex_init(&mlock);
++  thread_spin_init(&lock);
++  struct balance b1 = {"b1", 3200};
++  struct balance b2 = {"b2", 2800};
++ 
++  void *s1, *s2;
++  int thread1, thread2, r1, r2;
++
++  s1 = malloc(4096); // 4096 is the PGSIZE defined in kernel/riscv.h
++  s2 = malloc(4096);
++
++  thread1 = thread_create(do_work, (void*)&b1, s1);
++  thread2 = thread_create(do_work, (void*)&b2, s2);
++
++  
++
++  r1 = thread_join(thread1);
++  r2 = thread_join(thread2);
++  
++  printf("Threads finished: (%d):%d, (%d):%d, shared balance:%d\n", 
++      thread1, r1, thread2, r2, total_balance);
++
++  exit(0);
++}
++
++
++
+diff --git a/user/user.h b/user/user.h
+index 04013ca..864314a 100644
+--- a/user/user.h
++++ b/user/user.h
+@@ -23,6 +23,10 @@ char* sbrk(int);
+ int sleep(int);
+ int uptime(void);
+ 
++int thread_create(void(*fcn)(void*), void *arg, void*stack);
++int thread_join(int thread_id);
++void thread_exit(void);
++
+ // ulib.c
+ int stat(const char*, struct stat*);
+ char* strcpy(char*, const char*);
+diff --git a/user/usys.pl b/user/usys.pl
+index 01e426e..a334aa7 100755
+--- a/user/usys.pl
++++ b/user/usys.pl
+@@ -36,3 +36,6 @@ entry("getpid");
+ entry("sbrk");
+ entry("sleep");
+ entry("uptime");
++entry("thread_create");
++entry("thread_join");
++entry("thread_exit");
